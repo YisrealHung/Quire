@@ -335,6 +335,61 @@ impl SingleByteEncoding {
     pub fn code_to_glyph_name(&self, code: u8) -> Option<&str> {
         self.names[code as usize].as_deref()
     }
+
+    pub fn code_to_glyph_name_or_default(&self, code: u8) -> Option<String> {
+        if let Some(ref name) = self.names[code as usize] {
+            return Some(name.clone());
+        }
+        let ch = self.chars[code as usize]?;
+        let name = match ch {
+            ' ' => "space",
+            '!' => "exclam",
+            '"' => "quotedbl",
+            '#' => "numbersign",
+            '$' => "dollar",
+            '%' => "percent",
+            '&' => "ampersand",
+            '\'' => "quotesingle",
+            '(' => "parenleft",
+            ')' => "parenright",
+            '*' => "asterisk",
+            '+' => "plus",
+            ',' => "comma",
+            '-' => "hyphen",
+            '.' => "period",
+            '/' => "slash",
+            '0' => "zero",
+            '1' => "one",
+            '2' => "two",
+            '3' => "three",
+            '4' => "four",
+            '5' => "five",
+            '6' => "six",
+            '7' => "seven",
+            '8' => "eight",
+            '9' => "nine",
+            ':' => "colon",
+            ';' => "semicolon",
+            '<' => "less",
+            '=' => "equal",
+            '>' => "greater",
+            '?' => "question",
+            '@' => "at",
+            '[' => "bracketleft",
+            '\\' => "backslash",
+            ']' => "bracketright",
+            '^' => "asciicircum",
+            '_' => "underscore",
+            '`' => "grave",
+            '{' => "braceleft",
+            '|' => "bar",
+            '}' => "braceright",
+            '~' => "asciitilde",
+            'A'..='Z' | 'a'..='z' => return Some(ch.to_string()),
+            _ => return None,
+        };
+        Some(name.to_string())
+    }
 }
 
 /// Core Adobe Glyph List mapping (ASCII, Latin-1, ligatures, punctuation, math/Greek, `uniXXXX`).

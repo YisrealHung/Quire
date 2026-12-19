@@ -58,6 +58,7 @@ fn apply_filter(name: &str, data: &[u8], parms: Option<&PdfDict>) -> Result<Vec<
         "CCITTFaxDecode" | "CCF" => decode_ccitt_fax(data, parms),
         "ASCIIHexDecode" | "AHx" => decode_ascii_hex(data),
         "ASCII85Decode" | "A85" => decode_ascii_85(data),
+        "Crypt" => Ok(data.to_vec()),
         other => Err(PdfError::UnsupportedFeature {
             category: "Filter".to_string(),
             name: other.to_string(),

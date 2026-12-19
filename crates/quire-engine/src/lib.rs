@@ -1,5 +1,6 @@
 pub mod cmap;
 pub mod content;
+pub mod crypto;
 pub mod diagnostics;
 pub mod document;
 pub mod error;

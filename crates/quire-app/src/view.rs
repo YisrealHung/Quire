@@ -1,30 +1,76 @@
 use crate::Message;
-use crate::state::{SidebarTab, ViewerState};
+use crate::state::{
+    DocumentLayout, PAGE_GAP, SidebarTab, THUMB_GAP, THUMB_SLOT_HEIGHT, THUMB_STRIDE,
+    VIEWPORT_PAD_X, ViewerState,
+};
 use crate::theme::{
     self, PaletteTokens, canvas_style, card_style, ghost_button_style, paper_frame_style,
     primary_button_style, sidebar_style, thumb_button_style, toolbar_style,
 };
-use iced::widget::{Space, button, column, container, image, row, scrollable, text};
-use iced::{Alignment, Element, Length, Padding};
-use quire_engine::{PdfDocument, RenderedPage};
+use iced::widget::{Id, Space, button, column, container, image, row, scrollable, text};
+use iced::{Alignment, ContentFit, Element, Length, Padding};
+use quire_engine::{PageDiagnostics, PdfDocument};
 use std::collections::HashMap;
 use std::sync::Arc;
 
+pub const SIDEBAR_WIDTH: f32 = 260.0;
+
+pub fn viewport_scroll_id() -> Id {
+    Id::new("quire-pdf-viewport")
+}
+
+pub fn sidebar_scroll_id() -> Id {
+    Id::new("quire-sidebar-pages")
+}
+
+#[derive(Clone, Debug)]
+pub struct CachedPageHandle {
+    pub dpi_tenths: u32,
+    pub handle: image::Handle,
+}
+
+#[derive(Clone, Debug)]
+pub struct PageInspectorData {
+    pub width: u32,
+    pub height: u32,
+    pub diagnostics: PageDiagnostics,
+}
+
+#[allow(clippy::too_many_arguments)]
 pub fn build_view<'a>(
     state: &'a ViewerState,
     doc: Option<&'a Arc<PdfDocument>>,
-    current_page: Option<&'a Arc<RenderedPage>>,
-    current_handle: Option<&'a image::Handle>,
+    layout: &'a DocumentLayout,
+    viewport_scroll_y: f32,
+    viewport_size: (f32, f32),
+    sidebar_scroll_y: f32,
+    sidebar_height: f32,
+    page_handles: &'a HashMap<usize, CachedPageHandle>,
+    current_inspector: Option<&'a PageInspectorData>,
     thumbnails: &'a HashMap<usize, image::Handle>,
-    is_loading: bool,
 ) -> Element<'a, Message> {
     let t = theme::tokens(state.theme);
 
     let toolbar = build_toolbar(state, t);
     let body: Element<'a, Message> = if state.has_document() {
-        let viewport = build_viewport(state, current_handle, is_loading, t);
+        let viewport = build_viewport(
+            state,
+            layout,
+            viewport_scroll_y,
+            viewport_size,
+            page_handles,
+            t,
+        );
         if state.sidebar_open {
-            let sidebar = build_sidebar(state, doc, current_page, thumbnails, t);
+            let sidebar = build_sidebar(
+                state,
+                doc,
+                current_inspector,
+                thumbnails,
+                sidebar_scroll_y,
+                sidebar_height,
+                t,
+            );
             row![sidebar, viewport].height(Length::Fill).into()
         } else {
             viewport
@@ -44,11 +90,6 @@ fn build_toolbar<'a>(state: &'a ViewerState, t: PaletteTokens) -> Element<'a, Me
         .padding([6, 12])
         .style(primary_button_style(t))
         .on_press(Message::OpenFileDialog);
-
-    let sample_btn = button(text("Sample").size(13))
-        .padding([6, 10])
-        .style(ghost_button_style(t, false))
-        .on_press(Message::LoadSample);
 
     let title_str = state
         .doc_title
@@ -113,7 +154,6 @@ fn build_toolbar<'a>(state: &'a ViewerState, t: PaletteTokens) -> Element<'a, Me
 
     let content = row![
         open_btn,
-        sample_btn,
         Space::new().width(10),
         title,
         Space::new().width(Length::Fill),
@@ -147,8 +187,10 @@ fn build_toolbar<'a>(state: &'a ViewerState, t: PaletteTokens) -> Element<'a, Me
 fn build_sidebar<'a>(
     state: &'a ViewerState,
     doc: Option<&'a Arc<PdfDocument>>,
-    current_page: Option<&'a Arc<RenderedPage>>,
+    current_inspector: Option<&'a PageInspectorData>,
     thumbnails: &'a HashMap<usize, image::Handle>,
+    sidebar_scroll_y: f32,
+    sidebar_height: f32,
     t: PaletteTokens,
 ) -> Element<'a, Message> {
     let tabs = row![
@@ -169,12 +211,14 @@ fn build_sidebar<'a>(
     .spacing(6);
 
     let panel_body: Element<'a, Message> = match state.sidebar_tab {
-        SidebarTab::Pages => build_pages_panel(state, thumbnails, t),
-        SidebarTab::Inspector => build_inspector_panel(state, doc, current_page, t),
+        SidebarTab::Pages => {
+            build_pages_panel(state, thumbnails, sidebar_scroll_y, sidebar_height, t)
+        }
+        SidebarTab::Inspector => build_inspector_panel(state, doc, current_inspector, t),
     };
 
     container(column![tabs, panel_body].spacing(10).padding(10))
-        .width(260)
+        .width(SIDEBAR_WIDTH)
         .height(Length::Fill)
         .style(sidebar_style(t))
         .into()
@@ -183,46 +227,72 @@ fn build_sidebar<'a>(
 fn build_pages_panel<'a>(
     state: &'a ViewerState,
     thumbnails: &'a HashMap<usize, image::Handle>,
+    sidebar_scroll_y: f32,
+    sidebar_height: f32,
     t: PaletteTokens,
 ) -> Element<'a, Message> {
-    let mut list = column![].spacing(10).width(Length::Fill);
+    let mut list = column![].spacing(0).width(Length::Fill);
 
-    for idx in 0..state.page_count {
-        let selected = idx == state.current_page;
-        let thumb_content: Element<'a, Message> = if let Some(handle) = thumbnails.get(&idx) {
-            column![
-                image(handle.clone()).width(180),
-                text(format!("Page {}", idx + 1))
-                    .size(11)
-                    .color(t.text_muted),
-            ]
-            .spacing(4)
-            .align_x(Alignment::Center)
-            .into()
-        } else {
-            container(text(format!("Page {}", idx + 1)).size(12).color(t.text_muted))
-                .width(180)
-                .height(100)
+    if let Some((start, end)) =
+        DocumentLayout::sidebar_visible_range(state.page_count, sidebar_scroll_y, sidebar_height)
+    {
+        if start > 0 {
+            list = list.push(Space::new().height(start as f32 * THUMB_STRIDE));
+        }
+
+        for idx in start..=end {
+            let selected = idx == state.current_page;
+            let thumb_inner: Element<'a, Message> = if let Some(handle) = thumbnails.get(&idx) {
+                column![
+                    image(handle.clone())
+                        .width(180)
+                        .height(116)
+                        .content_fit(ContentFit::Contain),
+                    text(format!("Page {}", idx + 1))
+                        .size(11)
+                        .color(t.text_muted),
+                ]
+                .spacing(4)
                 .align_x(Alignment::Center)
-                .align_y(Alignment::Center)
                 .into()
-        };
+            } else {
+                container(text(format!("Page {}", idx + 1)).size(12).color(t.text_muted))
+                    .width(180)
+                    .height(136)
+                    .align_x(Alignment::Center)
+                    .align_y(Alignment::Center)
+                    .into()
+            };
 
-        let btn = button(thumb_content)
-            .padding(6)
-            .style(thumb_button_style(t, selected))
-            .on_press(Message::GotoPage(idx));
+            let btn = button(thumb_inner)
+                .padding(6)
+                .height(THUMB_SLOT_HEIGHT)
+                .style(thumb_button_style(t, selected))
+                .on_press(Message::GotoPage(idx));
 
-        list = list.push(container(btn).width(Length::Fill).align_x(Alignment::Center));
+            list = list.push(container(btn).width(Length::Fill).align_x(Alignment::Center));
+            if idx < end {
+                list = list.push(Space::new().height(THUMB_GAP));
+            }
+        }
+
+        let remaining = state.page_count.saturating_sub(end + 1);
+        if remaining > 0 {
+            list = list.push(Space::new().height(remaining as f32 * THUMB_STRIDE));
+        }
     }
 
-    scrollable(list).height(Length::Fill).into()
+    scrollable(list)
+        .id(sidebar_scroll_id())
+        .on_scroll(Message::SidebarScrolled)
+        .height(Length::Fill)
+        .into()
 }
 
 fn build_inspector_panel<'a>(
     state: &'a ViewerState,
     doc: Option<&'a Arc<PdfDocument>>,
-    current_page: Option<&'a Arc<RenderedPage>>,
+    current_inspector: Option<&'a PageInspectorData>,
     t: PaletteTokens,
 ) -> Element<'a, Message> {
     let mut info = column![].spacing(8).width(Length::Fill);
@@ -279,7 +349,7 @@ fn build_inspector_panel<'a>(
         );
     }
 
-    if let Some(rendered) = current_page {
+    if let Some(rendered) = current_inspector {
         let diag = &rendered.diagnostics;
         info = info
             .push(Space::new().height(4))
@@ -318,45 +388,97 @@ fn build_inspector_panel<'a>(
 
 fn build_viewport<'a>(
     state: &'a ViewerState,
-    current_handle: Option<&'a image::Handle>,
-    is_loading: bool,
+    layout: &'a DocumentLayout,
+    viewport_scroll_y: f32,
+    viewport_size: (f32, f32),
+    page_handles: &'a HashMap<usize, CachedPageHandle>,
     t: PaletteTokens,
 ) -> Element<'a, Message> {
-    let inner: Element<'a, Message> = if let Some(handle) = current_handle {
-        let page_frame = container(image(handle.clone()))
-            .style(paper_frame_style(t));
-        let mut stack = column![page_frame].spacing(8).align_x(Alignment::Center);
-        if is_loading {
-            stack = stack.push(text("Rendering...").size(12).color(t.text_muted));
-        }
-        if let Some(msg) = &state.status_message {
-            stack = stack.push(text(msg).size(12).color(t.text_muted));
-        }
-        stack.into()
-    } else if is_loading {
-        text("Rendering page...").size(15).color(t.text_muted).into()
-    } else {
-        text(
-            state
-                .status_message
-                .as_deref()
-                .unwrap_or("No page rendered yet."),
-        )
-        .size(14)
-        .color(t.text_muted)
-        .into()
+    let (viewport_w, viewport_h) = viewport_size;
+    let Some((first, last)) = layout.visible_range(viewport_scroll_y, viewport_h) else {
+        let msg = state
+            .status_message
+            .as_deref()
+            .unwrap_or("No pages to display.");
+        return container(text(msg).size(14).color(t.text_muted))
+            .width(Length::Fill)
+            .height(Length::Fill)
+            .align_x(Alignment::Center)
+            .align_y(Alignment::Center)
+            .style(canvas_style(t))
+            .into();
     };
 
-    let centered = container(inner)
-        .width(Length::Fill)
-        .padding(28)
+    let start = first.saturating_sub(1);
+    let end = (last + 1).min(layout.pages.len() - 1);
+
+    let mut stack = column![].spacing(0).align_x(Alignment::Center);
+
+    let top_spacer = layout.pages[start].y;
+    if top_spacer > 0.0 {
+        stack = stack.push(Space::new().height(top_spacer));
+    }
+
+    for i in start..=end {
+        let p = layout.pages[i];
+        let page_frame: Element<'a, Message> = if let Some(cached) = page_handles.get(&i) {
+            container(
+                image(cached.handle.clone())
+                    .width(p.width)
+                    .height(p.height)
+                    .content_fit(ContentFit::Fill),
+            )
+            .width(p.width)
+            .height(p.height)
+            .style(paper_frame_style(t))
+            .into()
+        } else {
+            container(text(format!("Page {}", i + 1)).size(13).color(t.text_muted))
+                .width(p.width)
+                .height(p.height)
+                .align_x(Alignment::Center)
+                .align_y(Alignment::Center)
+                .style(paper_frame_style(t))
+                .into()
+        };
+
+        stack = stack.push(page_frame);
+        if i < end {
+            stack = stack.push(Space::new().height(PAGE_GAP));
+        }
+    }
+
+    let bottom_spacer = (layout.total_height - (layout.pages[end].y + layout.pages[end].height)).max(0.0);
+    if bottom_spacer > 0.0 {
+        stack = stack.push(Space::new().height(bottom_spacer));
+    }
+
+    let min_content_w = layout.max_width + VIEWPORT_PAD_X * 2.0;
+    let content_width = if min_content_w > viewport_w {
+        Length::Fixed(min_content_w)
+    } else {
+        Length::Fill
+    };
+
+    let centered = container(stack)
+        .width(content_width)
         .align_x(Alignment::Center);
 
-    container(scrollable(centered).width(Length::Fill).height(Length::Fill))
-        .width(Length::Fill)
-        .height(Length::Fill)
-        .style(canvas_style(t))
-        .into()
+    container(
+        scrollable(centered)
+            .id(viewport_scroll_id())
+            .direction(scrollable::Direction::Both {
+                vertical: scrollable::Scrollbar::default(),
+                horizontal: scrollable::Scrollbar::default(),
+            })
+            .on_scroll(Message::ViewportScrolled)
+            .width(Length::Fill)
+            .height(Length::Fill),
+    )
+    .width(Length::Fill)
+    .height(Length::Fill)
+    .style(canvas_style(t))
+    .into()
 }
 
 fn build_welcome<'a>(state: &'a ViewerState, t: PaletteTokens) -> Element<'a, Message> {
@@ -366,17 +488,10 @@ fn build_welcome<'a>(state: &'a ViewerState, t: PaletteTokens) -> Element<'a, Me
             .size(14)
             .color(t.text_muted),
         Space::new().height(12),
-        row![
-            button(text("Open PDF File").size(14))
-                .padding([10, 18])
-                .style(primary_button_style(t))
-                .on_press(Message::OpenFileDialog),
-            button(text("Open Built-in Sample").size(14))
-                .padding([10, 18])
-                .style(ghost_button_style(t, true))
-                .on_press(Message::LoadSample),
-        ]
-        .spacing(12),
+        button(text("Open PDF File").size(14))
+            .padding([10, 18])
+            .style(primary_button_style(t))
+            .on_press(Message::OpenFileDialog),
         Space::new().height(8),
         text("Tip: Drag & drop a PDF file into this window, or press Ctrl+O.")
             .size(12)

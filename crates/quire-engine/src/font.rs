@@ -1,12 +1,104 @@
 use crate::cmap::{SingleByteEncoding, ToUnicodeMap};
+use crate::content::{ContentOp, parse_content_stream};
+use crate::diagnostics::PageDiagnostics;
 use crate::document::PdfDocument;
 use crate::filters::decode_stream;
 use crate::object::{PdfDict, PdfObject};
 use encoding_rs::{BIG5, EUC_KR, Encoding, GB18030, SHIFT_JIS};
 use std::collections::HashMap;
-use std::sync::{Arc, OnceLock};
-use tiny_skia::{Path, PathBuilder};
+use std::sync::{Arc, OnceLock, RwLock};
+use tiny_skia::{Path, PathBuilder, Transform};
 use ttf_parser::{Face, GlyphId, OutlineBuilder, PlatformId};
+
+pub struct Type3Font {
+    pub font_matrix: Transform,
+    pub resources: Option<PdfDict>,
+    char_proc_refs: HashMap<String, PdfObject>,
+    parsed_procs: RwLock<HashMap<String, Option<Arc<Vec<ContentOp>>>>>,
+}
+
+impl std::fmt::Debug for Type3Font {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("Type3Font")
+            .field("font_matrix", &self.font_matrix)
+            .field("char_proc_count", &self.char_proc_refs.len())
+            .finish()
+    }
+}
+
+impl Type3Font {
+    fn from_pdf_dict(doc: &PdfDocument, dict: &PdfDict) -> Self {
+        let font_matrix = dict
+            .get("FontMatrix")
+            .and_then(|o| doc.resolve(o).ok())
+            .and_then(|o| {
+                let arr = o.as_array()?;
+                if arr.len() >= 6 {
+                    Some(Transform::from_row(
+                        arr[0].as_f64()? as f32,
+                        arr[1].as_f64()? as f32,
+                        arr[2].as_f64()? as f32,
+                        arr[3].as_f64()? as f32,
+                        arr[4].as_f64()? as f32,
+                        arr[5].as_f64()? as f32,
+                    ))
+                } else {
+                    None
+                }
+            })
+            .unwrap_or_else(|| Transform::from_row(0.001, 0.0, 0.0, 0.001, 0.0, 0.0));
+
+        let resources = dict
+            .get("Resources")
+            .and_then(|o| doc.resolve(o).ok())
+            .and_then(|o| o.as_dict().cloned());
+
+        let mut char_proc_refs = HashMap::new();
+        if let Some(cp_obj) = dict.get("CharProcs")
+            && let Ok(cp_val) = doc.resolve(cp_obj)
+            && let Some(cp_dict) = cp_val.as_dict()
+        {
+            for (k, v) in cp_dict {
+                char_proc_refs.insert(k.clone(), v.clone());
+            }
+        }
+
+        Self {
+            font_matrix,
+            resources,
+            char_proc_refs,
+            parsed_procs: RwLock::new(HashMap::new()),
+        }
+    }
+
+    pub fn char_proc_ops(
+        &self,
+        doc: &PdfDocument,
+        glyph_name: &str,
+    ) -> Option<Arc<Vec<ContentOp>>> {
+        if let Ok(cache) = self.parsed_procs.read()
+            && let Some(cached) = cache.get(glyph_name)
+        {
+            return cached.clone();
+        }
+
+        let ops = self
+            .char_proc_refs
+            .get(glyph_name)
+            .and_then(|obj| doc.resolve(obj).ok())
+            .and_then(|obj| obj.as_stream().cloned())
+            .and_then(|stream| decode_stream(&stream).ok())
+            .map(|bytes| {
+                let mut diag = PageDiagnostics::new();
+                Arc::new(parse_content_stream(&bytes, &mut diag))
+            });
+
+        if let Ok(mut cache) = self.parsed_procs.write() {
+            cache.insert(glyph_name.to_string(), ops.clone());
+        }
+        ops
+    }
+}
 
 #[derive(Clone, Debug)]
 enum CidToGidMap {
@@ -79,6 +171,7 @@ pub struct ResolvedFont {
     widths: FontWidths,
     missing_width: f32,
     has_pdf_widths: bool,
+    type3: Option<Arc<Type3Font>>,
 }
 
 impl ResolvedFont {
@@ -151,6 +244,31 @@ impl ResolvedFont {
                 widths,
                 missing_width: default_w,
                 has_pdf_widths,
+                type3: None,
+            })
+        } else if subtype == "Type3" {
+            let encoding = SingleByteEncoding::from_pdf_encoding(doc, dict.get("Encoding"));
+            let (widths, missing_width) = parse_simple_widths(doc, dict);
+            let has_pdf_widths = !widths.map.is_empty();
+            let type3 = Arc::new(Type3Font::from_pdf_dict(doc, dict));
+
+            Some(Self {
+                base_font,
+                subtype,
+                is_cid: false,
+                is_embedded: true,
+                is_symbolic: false,
+                decoding_mode: TextDecodingMode::SingleByte,
+                units_per_em: 1000.0,
+                font_data: Arc::new(Vec::new()),
+                face_index: 0,
+                encoding,
+                to_unicode,
+                cid_to_gid: CidToGidMap::Identity,
+                widths,
+                missing_width,
+                has_pdf_widths,
+                type3: Some(type3),
             })
         } else {
             let encoding = SingleByteEncoding::from_pdf_encoding(doc, dict.get("Encoding"));
@@ -195,8 +313,21 @@ impl ResolvedFont {
                 widths,
                 missing_width,
                 has_pdf_widths,
+                type3: None,
             })
         }
+    }
+
+    pub fn type3(&self) -> Option<&Type3Font> {
+        self.type3.as_deref()
+    }
+
+    pub fn type3_glyph_name(&self, code: u8) -> Option<String> {
+        self.encoding.code_to_glyph_name_or_default(code)
+    }
+
+    pub fn raw_width_for_code(&self, code: u32) -> Option<f32> {
+        self.widths.width_for_code(code)
     }
 
     pub fn decode_text(&self, bytes: &[u8]) -> Vec<GlyphItem> {

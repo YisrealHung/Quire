@@ -1,3 +1,4 @@
+use crate::crypto::StandardDecryptor;
 use crate::diagnostics::{DiagnosticCategory, PageDiagnostics};
 use crate::error::{PdfError, Result};
 use crate::filters::decode_stream;
@@ -62,6 +63,8 @@ pub struct PdfDocument {
     data: Arc<Vec<u8>>,
     pub version: String,
     pub xref: XRefTable,
+    decryptor: Option<StandardDecryptor>,
+    encrypt_obj_ref: Option<ObjRef>,
     obj_stm_cache: RwLock<HashMap<u32, Vec<(u32, PdfObject)>>>,
     font_cache: RwLock<HashMap<ObjRef, Arc<ResolvedFont>>>,
     pages: Vec<PageInfo>,
@@ -69,21 +72,55 @@ pub struct PdfDocument {
 
 impl PdfDocument {
     pub fn open(path: impl AsRef<Path>) -> Result<Self> {
+        Self::open_with_password(path, b"")
+    }
+
+    pub fn open_with_password(path: impl AsRef<Path>, password: &[u8]) -> Result<Self> {
         let bytes = std::fs::read(path)?;
-        Self::from_bytes(bytes)
+        Self::from_bytes_with_password(bytes, password)
     }
 
     pub fn from_bytes(bytes: Vec<u8>) -> Result<Self> {
+        Self::from_bytes_with_password(bytes, b"")
+    }
+
+    pub fn from_bytes_with_password(bytes: Vec<u8>, password: &[u8]) -> Result<Self> {
         let version = parse_header_version(&bytes)?;
         let xref = parse_xref(&bytes)?;
         let mut doc = Self {
             data: Arc::new(bytes),
             version,
             xref,
+            decryptor: None,
+            encrypt_obj_ref: None,
             obj_stm_cache: RwLock::new(HashMap::new()),
             font_cache: RwLock::new(HashMap::new()),
             pages: Vec::new(),
         };
+
+        if let Some(enc_entry) = doc.xref.trailer.get("Encrypt").cloned() {
+            doc.encrypt_obj_ref = enc_entry.as_ref();
+            if let Ok(enc_obj) = doc.resolve(&enc_entry)
+                && let Some(enc_dict) = enc_obj.as_dict()
+            {
+                let file_id0 = doc
+                    .xref
+                    .trailer
+                    .get("ID")
+                    .and_then(|id_obj| doc.resolve(id_obj).ok())
+                    .and_then(|id_val| {
+                        id_val
+                            .as_array()
+                            .and_then(|a| a.first())
+                            .and_then(PdfObject::as_bytes)
+                            .map(|b| b.to_vec())
+                    })
+                    .unwrap_or_default();
+                doc.decryptor =
+                    StandardDecryptor::from_encrypt_dict(enc_dict, &file_id0, password);
+            }
+        }
+
         let pages = doc.collect_pages()?;
         doc.pages = pages;
         Ok(doc)
@@ -95,6 +132,10 @@ impl PdfDocument {
 
     pub fn is_encrypted(&self) -> bool {
         self.xref.trailer.contains_key("Encrypt")
+    }
+
+    pub fn is_decrypted(&self) -> bool {
+        self.decryptor.is_some()
     }
 
     pub fn page_count(&self) -> usize {
@@ -143,7 +184,12 @@ impl PdfDocument {
         match *entry {
             XRefEntry::Free => Err(PdfError::ObjectNotFound(obj_ref)),
             XRefEntry::InUse { offset, .. } => {
-                let (_found_ref, obj) = parse_indirect_object(&self.data, offset)?;
+                let (found_ref, mut obj) = parse_indirect_object(&self.data, offset)?;
+                if let Some(ref dec) = self.decryptor
+                    && Some(found_ref) != self.encrypt_obj_ref
+                {
+                    dec.decrypt_object(&mut obj, found_ref);
+                }
                 Ok(obj)
             }
             XRefEntry::Compressed { obj_stm_num, index } => {
@@ -447,7 +493,7 @@ impl PdfDocument {
 
     /// Scans page `/Resources` for unsupported fonts, XObjects, and color spaces.
     pub fn inspect_page_resources(&self, page_index: usize, diag: &mut PageDiagnostics) {
-        if self.is_encrypted() {
+        if self.is_encrypted() && !self.is_decrypted() {
             diag.record_unsupported(DiagnosticCategory::Other, "Encrypt");
             diag.warn(
                 "Document contains /Encrypt dictionary (encrypted content is not decrypted)",
@@ -458,7 +504,7 @@ impl PdfDocument {
             return;
         };
 
-        // /Font — Phase 3 supports TrueType, Type0, Type1, MMType1 (via embedded or fallback font)
+        // /Font — supports TrueType, Type0, Type1, MMType1, and Type3
         if let Some(fonts_obj) = page.resources.get("Font")
             && let Ok(fonts_val) = self.resolve(fonts_obj)
             && let Some(fonts_dict) = fonts_val.as_dict()
@@ -471,7 +517,7 @@ impl PdfDocument {
                         .get("Subtype")
                         .and_then(PdfObject::as_name)
                         .unwrap_or("Unknown");
-                    if !matches!(subtype, "TrueType" | "Type0" | "Type1" | "MMType1") {
+                    if !matches!(subtype, "TrueType" | "Type0" | "Type1" | "MMType1" | "Type3") {
                         diag.record_unsupported(DiagnosticCategory::FontSubtype, subtype);
                     }
                 }

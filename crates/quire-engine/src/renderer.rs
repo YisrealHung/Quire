@@ -3,7 +3,7 @@ use crate::diagnostics::{DiagnosticCategory, PageDiagnostics};
 use crate::document::{PdfDocument, Rect};
 use crate::error::{PdfError, Result};
 use crate::filters::{decode_stream, stream_filters};
-use crate::font::ResolvedFont;
+use crate::font::{ResolvedFont, Type3Font};
 use crate::object::{PdfDict, PdfObject, PdfStream};
 use crate::shading::render_shading;
 use image::ImageFormat;
@@ -115,7 +115,7 @@ struct GraphicsState {
     dash_array: Vec<f32>,
     dash_phase: f32,
     text: TextState,
-    clip_mask: Option<Mask>,
+    clip_mask: Option<Arc<Mask>>,
 }
 
 impl GraphicsState {
@@ -219,6 +219,7 @@ struct RenderContext<'a> {
     current_point: Option<(f32, f32)>,
     subpath_start: Option<(f32, f32)>,
     pending_clip: Option<FillRule>,
+    ignore_color_ops: bool,
     diag: &'a mut PageDiagnostics,
 }
 
@@ -299,6 +300,7 @@ pub fn render_page(
         current_point: None,
         subpath_start: None,
         pending_clip: None,
+        ignore_color_ops: false,
         diag: &mut diag,
     };
 
@@ -532,9 +534,9 @@ fn execute_ops(ctx: &mut RenderContext<'_>, resources: &PdfDict, ops: &[ContentO
                 ctx.diag.executed_ops += 1;
             }
 
-            // Color operators
+            // Color operators (ignored inside Type 3 CharProcs that begin with d1)
             "g" => {
-                if !args.is_empty() {
+                if !ctx.ignore_color_ops && !args.is_empty() {
                     let g = clamp01(num(args, 0));
                     ctx.state.fill_cs = "DeviceGray".to_string();
                     ctx.state.fill_pattern = None;
@@ -543,7 +545,7 @@ fn execute_ops(ctx: &mut RenderContext<'_>, resources: &PdfDict, ops: &[ContentO
                 ctx.diag.executed_ops += 1;
             }
             "G" => {
-                if !args.is_empty() {
+                if !ctx.ignore_color_ops && !args.is_empty() {
                     let g = clamp01(num(args, 0));
                     ctx.state.stroke_cs = "DeviceGray".to_string();
                     ctx.state.stroke_pattern = None;
@@ -552,7 +554,7 @@ fn execute_ops(ctx: &mut RenderContext<'_>, resources: &PdfDict, ops: &[ContentO
                 ctx.diag.executed_ops += 1;
             }
             "rg" => {
-                if args.len() >= 3 {
+                if !ctx.ignore_color_ops && args.len() >= 3 {
                     ctx.state.fill_cs = "DeviceRGB".to_string();
                     ctx.state.fill_pattern = None;
                     ctx.state.fill_color = Color::from_rgba(
@@ -566,7 +568,7 @@ fn execute_ops(ctx: &mut RenderContext<'_>, resources: &PdfDict, ops: &[ContentO
                 ctx.diag.executed_ops += 1;
             }
             "RG" => {
-                if args.len() >= 3 {
+                if !ctx.ignore_color_ops && args.len() >= 3 {
                     ctx.state.stroke_cs = "DeviceRGB".to_string();
                     ctx.state.stroke_pattern = None;
                     ctx.state.stroke_color = Color::from_rgba(
@@ -580,7 +582,7 @@ fn execute_ops(ctx: &mut RenderContext<'_>, resources: &PdfDict, ops: &[ContentO
                 ctx.diag.executed_ops += 1;
             }
             "k" => {
-                if args.len() >= 4 {
+                if !ctx.ignore_color_ops && args.len() >= 4 {
                     ctx.state.fill_cs = "DeviceCMYK".to_string();
                     ctx.state.fill_pattern = None;
                     ctx.state.fill_color = cmyk_to_color(
@@ -593,7 +595,7 @@ fn execute_ops(ctx: &mut RenderContext<'_>, resources: &PdfDict, ops: &[ContentO
                 ctx.diag.executed_ops += 1;
             }
             "K" => {
-                if args.len() >= 4 {
+                if !ctx.ignore_color_ops && args.len() >= 4 {
                     ctx.state.stroke_cs = "DeviceCMYK".to_string();
                     ctx.state.stroke_pattern = None;
                     ctx.state.stroke_color = cmyk_to_color(
@@ -606,7 +608,9 @@ fn execute_ops(ctx: &mut RenderContext<'_>, resources: &PdfDict, ops: &[ContentO
                 ctx.diag.executed_ops += 1;
             }
             "cs" => {
-                if let Some(cs_name) = args.first().and_then(PdfObject::as_name) {
+                if !ctx.ignore_color_ops
+                    && let Some(cs_name) = args.first().and_then(PdfObject::as_name)
+                {
                     ctx.state.fill_cs = resolve_color_space_name(ctx.doc, resources, cs_name);
                     if ctx.state.fill_cs != "Pattern" {
                         ctx.state.fill_pattern = None;
@@ -622,7 +626,9 @@ fn execute_ops(ctx: &mut RenderContext<'_>, resources: &PdfDict, ops: &[ContentO
                 ctx.diag.executed_ops += 1;
             }
             "CS" => {
-                if let Some(cs_name) = args.first().and_then(PdfObject::as_name) {
+                if !ctx.ignore_color_ops
+                    && let Some(cs_name) = args.first().and_then(PdfObject::as_name)
+                {
                     ctx.state.stroke_cs = resolve_color_space_name(ctx.doc, resources, cs_name);
                     if ctx.state.stroke_cs != "Pattern" {
                         ctx.state.stroke_pattern = None;
@@ -638,7 +644,9 @@ fn execute_ops(ctx: &mut RenderContext<'_>, resources: &PdfDict, ops: &[ContentO
                 ctx.diag.executed_ops += 1;
             }
             "sc" | "scn" => {
-                if ctx.state.fill_cs == "Pattern"
+                if ctx.ignore_color_ops {
+                    ctx.diag.executed_ops += 1;
+                } else if ctx.state.fill_cs == "Pattern"
                     && let Some(pat_name) = args.last().and_then(PdfObject::as_name)
                 {
                     ctx.state.fill_pattern = Some(pat_name.to_string());
@@ -653,7 +661,9 @@ fn execute_ops(ctx: &mut RenderContext<'_>, resources: &PdfDict, ops: &[ContentO
                 }
             }
             "SC" | "SCN" => {
-                if ctx.state.stroke_cs == "Pattern"
+                if ctx.ignore_color_ops {
+                    ctx.diag.executed_ops += 1;
+                } else if ctx.state.stroke_cs == "Pattern"
                     && let Some(pat_name) = args.last().and_then(PdfObject::as_name)
                 {
                     ctx.state.stroke_pattern = Some(pat_name.to_string());
@@ -666,6 +676,16 @@ fn execute_ops(ctx: &mut RenderContext<'_>, resources: &PdfDict, ops: &[ContentO
                     ctx.diag
                         .record_unsupported(DiagnosticCategory::Operator, name);
                 }
+            }
+
+            // Type 3 glyph metric operators
+            "d0" => {
+                ctx.ignore_color_ops = false;
+                ctx.diag.executed_ops += 1;
+            }
+            "d1" => {
+                ctx.ignore_color_ops = true;
+                ctx.diag.executed_ops += 1;
             }
 
             // Phase 3: Text object & state operators
@@ -764,7 +784,7 @@ fn execute_ops(ctx: &mut RenderContext<'_>, resources: &PdfDict, ops: &[ContentO
             }
             "Tj" => {
                 if let Some(bytes) = args.first().and_then(PdfObject::as_bytes) {
-                    show_text(ctx, resources, &mut font_cache, bytes);
+                    show_text(ctx, resources, &mut font_cache, bytes, depth);
                 }
                 ctx.diag.executed_ops += 1;
             }
@@ -773,7 +793,7 @@ fn execute_ops(ctx: &mut RenderContext<'_>, resources: &PdfDict, ops: &[ContentO
                     for item in arr {
                         match item {
                             PdfObject::String(bytes) => {
-                                show_text(ctx, resources, &mut font_cache, bytes);
+                                show_text(ctx, resources, &mut font_cache, bytes, depth);
                             }
                             PdfObject::Integer(_) | PdfObject::Real(_) => {
                                 let adj = item.as_f64().unwrap_or(0.0) as f32;
@@ -794,7 +814,7 @@ fn execute_ops(ctx: &mut RenderContext<'_>, resources: &PdfDict, ops: &[ContentO
                 ctx.text_line_matrix = ctx.text_line_matrix.pre_concat(m);
                 ctx.text_matrix = ctx.text_line_matrix;
                 if let Some(bytes) = args.first().and_then(PdfObject::as_bytes) {
-                    show_text(ctx, resources, &mut font_cache, bytes);
+                    show_text(ctx, resources, &mut font_cache, bytes, depth);
                 }
                 ctx.diag.executed_ops += 1;
             }
@@ -806,7 +826,7 @@ fn execute_ops(ctx: &mut RenderContext<'_>, resources: &PdfDict, ops: &[ContentO
                     ctx.text_line_matrix = ctx.text_line_matrix.pre_concat(m);
                     ctx.text_matrix = ctx.text_line_matrix;
                     if let Some(bytes) = args[2].as_bytes() {
-                        show_text(ctx, resources, &mut font_cache, bytes);
+                        show_text(ctx, resources, &mut font_cache, bytes, depth);
                     }
                 }
                 ctx.diag.executed_ops += 1;
@@ -857,14 +877,14 @@ fn finish_and_paint(
             } else {
                 let paint = ctx.state.fill_paint();
                 ctx.pixmap
-                    .fill_path(p, &paint, rule, ctx.state.ctm, ctx.state.clip_mask.as_ref());
+                    .fill_path(p, &paint, rule, ctx.state.ctm, ctx.state.clip_mask.as_deref());
             }
         }
         if do_stroke {
             let paint = ctx.state.stroke_paint();
             let st = ctx.state.build_stroke();
             ctx.pixmap
-                .stroke_path(p, &paint, &st, ctx.state.ctm, ctx.state.clip_mask.as_ref());
+                .stroke_path(p, &paint, &st, ctx.state.ctm, ctx.state.clip_mask.as_deref());
         }
         if let Some(clip_rule) = ctx.pending_clip.take() {
             apply_clip(ctx, p, clip_rule);
@@ -899,7 +919,7 @@ fn apply_shading_op(ctx: &mut RenderContext<'_>, resources: &PdfDict, sh_name: &
         shading_dict,
         ctx.state.ctm,
         ctx.pixmap,
-        ctx.state.clip_mask.as_ref(),
+        ctx.state.clip_mask.as_deref(),
         ctx.state.fill_alpha,
         ctx.state.blend_mode,
         ctx.diag,
@@ -978,7 +998,7 @@ fn fill_with_pattern(
     let w = ctx.pixmap.width();
     let h = ctx.pixmap.height();
     let mut mask = if let Some(existing) = ctx.state.clip_mask.clone() {
-        existing
+        (*existing).clone()
     } else if let Some(m) = Mask::new(w, h) {
         let mut m = m;
         m.fill_path(path, rule, true, ctx.state.ctm);
@@ -1285,11 +1305,11 @@ fn parse_annot_color(doc: &PdfDocument, c_obj: Option<&PdfObject>) -> Option<Col
 fn apply_clip(ctx: &mut RenderContext<'_>, path: &Path, rule: FillRule) {
     let w = ctx.pixmap.width();
     let h = ctx.pixmap.height();
-    if let Some(ref mut mask) = ctx.state.clip_mask {
-        mask.intersect_path(path, rule, true, ctx.state.ctm);
+    if let Some(ref mut mask_arc) = ctx.state.clip_mask {
+        Arc::make_mut(mask_arc).intersect_path(path, rule, true, ctx.state.ctm);
     } else if let Some(mut mask) = Mask::new(w, h) {
         mask.fill_path(path, rule, true, ctx.state.ctm);
-        ctx.state.clip_mask = Some(mask);
+        ctx.state.clip_mask = Some(Arc::new(mask));
     }
 }
 
@@ -1367,6 +1387,7 @@ fn show_text(
     resources: &PdfDict,
     font_cache: &mut HashMap<String, Option<Arc<ResolvedFont>>>,
     bytes: &[u8],
+    depth: usize,
 ) {
     let Some(font_key) = ctx.state.text.font_key.clone() else {
         return;
@@ -1384,6 +1405,11 @@ fn show_text(
         );
         return;
     };
+
+    if let Some(type3) = font.type3() {
+        show_type3_text(ctx, resources, &font, type3, bytes, depth);
+        return;
+    }
 
     let glyphs = font.decode_text(bytes);
     let font_size = ctx.state.text.font_size;
@@ -1421,7 +1447,7 @@ fn show_text(
                         &paint,
                         FillRule::Winding,
                         tf,
-                        ctx.state.clip_mask.as_ref(),
+                        ctx.state.clip_mask.as_deref(),
                     );
                 }
                 if do_stroke {
@@ -1429,7 +1455,7 @@ fn show_text(
                     let mut st = ctx.state.build_stroke();
                     st.width *= upem / font_size.abs().max(1.0);
                     ctx.pixmap
-                        .stroke_path(&path, &paint, &st, tf, ctx.state.clip_mask.as_ref());
+                        .stroke_path(&path, &paint, &st, tf, ctx.state.clip_mask.as_deref());
                 }
             }
         } else if !g.is_space {
@@ -1446,6 +1472,88 @@ fn show_text(
         };
         let tx = ((g.width_1000 / 1000.0) * font_size + ctx.state.text.char_spacing + extra_space)
             * h_scale;
+        ctx.text_matrix = ctx.text_matrix.pre_concat(Transform::from_translate(tx, 0.0));
+    }
+}
+
+fn show_type3_text(
+    ctx: &mut RenderContext<'_>,
+    resources: &PdfDict,
+    font: &ResolvedFont,
+    type3: &Type3Font,
+    bytes: &[u8],
+    depth: usize,
+) {
+    let font_size = ctx.state.text.font_size;
+    let h_scale = ctx.state.text.horiz_scale;
+    let rise = ctx.state.text.rise;
+    let mode = ctx.state.text.render_mode;
+    let text_scale_rise = Transform::from_row(font_size * h_scale, 0.0, 0.0, font_size, 0.0, rise);
+    let t3_res = type3.resources.as_ref().unwrap_or(resources);
+
+    for &b in bytes {
+        let glyph_name = font.type3_glyph_name(b);
+        let ops_opt = glyph_name
+            .as_deref()
+            .and_then(|name| type3.char_proc_ops(ctx.doc, name));
+
+        let w_glyph = font
+            .raw_width_for_code(b as u32)
+            .or_else(|| {
+                ops_opt.as_ref().and_then(|ops| {
+                    ops.iter()
+                        .find(|op| op.operator == "d0" || op.operator == "d1")
+                        .and_then(|op| op.operands.first()?.as_f64().map(|v| v as f32))
+                })
+            })
+            .unwrap_or(0.0);
+
+        if mode != 3
+            && mode != 7
+            && let Some(ops) = ops_opt
+        {
+            let char_ctm = ctx
+                .state
+                .ctm
+                .pre_concat(ctx.text_matrix)
+                .pre_concat(text_scale_rise)
+                .pre_concat(type3.font_matrix);
+
+            let saved_state_depth = ctx.state_stack.len();
+            ctx.state_stack.push(ctx.state.clone());
+            let saved_tm = ctx.text_matrix;
+            let saved_tlm = ctx.text_line_matrix;
+            let saved_pb = std::mem::take(&mut ctx.pb);
+            let saved_cp = ctx.current_point.take();
+            let saved_ss = ctx.subpath_start.take();
+            let saved_clip = ctx.pending_clip.take();
+            let saved_ignore_color = ctx.ignore_color_ops;
+
+            ctx.state.ctm = char_ctm;
+            ctx.ignore_color_ops = false;
+            ctx.diag.total_ops += ops.len();
+            execute_ops(ctx, t3_res, &ops, depth + 1);
+
+            ctx.state_stack.truncate(saved_state_depth + 1);
+            if let Some(prev) = ctx.state_stack.pop() {
+                ctx.state = prev;
+            }
+            ctx.text_matrix = saved_tm;
+            ctx.text_line_matrix = saved_tlm;
+            ctx.pb = saved_pb;
+            ctx.current_point = saved_cp;
+            ctx.subpath_start = saved_ss;
+            ctx.pending_clip = saved_clip;
+            ctx.ignore_color_ops = saved_ignore_color;
+        }
+
+        let extra_space = if b == 0x20 {
+            ctx.state.text.word_spacing
+        } else {
+            0.0
+        };
+        let w_text = w_glyph * type3.font_matrix.sx;
+        let tx = (w_text * font_size + ctx.state.text.char_spacing + extra_space) * h_scale;
         ctx.text_matrix = ctx.text_matrix.pre_concat(Transform::from_translate(tx, 0.0));
     }
 }
@@ -1569,7 +1677,7 @@ fn render_xobject(
                     img.as_ref(),
                     &paint,
                     draw_tf,
-                    ctx.state.clip_mask.as_ref(),
+                    ctx.state.clip_mask.as_deref(),
                 );
             }
         }

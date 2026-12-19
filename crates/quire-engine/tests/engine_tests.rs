@@ -887,3 +887,103 @@ fn p4_encrypt_flag_detection() {
             .contains_key(&(DiagnosticCategory::Other, "Encrypt".to_string()))
     );
 }
+
+#[test]
+fn type3_font_matrix_widths_d0_d1_and_resources() {
+    // Type 3 font with negative-Y FontMatrix [1/2048 0 0 -1/2048 0 0] and glyph-space Widths.
+    // Glyph 'A' (code 65): d1 (ignores inner green fill, inherits outer red fill).
+    // Glyph 'B' (code 66): d0 (honors inner blue fill via font-level Form XObject resource).
+    let mut out = Vec::new();
+    let mut offsets = vec![0usize];
+    out.extend_from_slice(b"%PDF-1.4\n");
+
+    let content = "1 0 0 rg BT /T3 40 Tf 1 0 0 1 10 60 Tm (AB) Tj ET";
+    // In font space with Y flipped (-1/2048), y in [-2048, 0] maps upward above baseline y=60.
+    // Width = 2048 -> advances by 2048 * (1/2048) * 40 = 40 pt.
+    let cp_a = "2048 0 0 -2048 2048 0 d1 0 1 0 rg 0 -2048 1536 2048 re f";
+    let cp_b = "2048 0 d0 /Box Do";
+    let form_box = "0 0 1 rg 0 -2048 1536 2048 re f";
+
+    offsets.push(out.len());
+    out.extend_from_slice(b"1 0 obj\n<< /Type /Catalog /Pages 2 0 R >>\nendobj\n");
+    offsets.push(out.len());
+    out.extend_from_slice(b"2 0 obj\n<< /Type /Pages /Kids [3 0 R] /Count 1 >>\nendobj\n");
+    offsets.push(out.len());
+    out.extend_from_slice(
+        b"3 0 obj\n<< /Type /Page /Parent 2 0 R /MediaBox [0 0 120 120] /Resources << /Font << /T3 5 0 R >> >> /Contents 4 0 R >>\nendobj\n",
+    );
+    offsets.push(out.len());
+    out.extend_from_slice(
+        format!(
+            "4 0 obj\n<< /Length {} >>\nstream\n{content}\nendstream\nendobj\n",
+            content.len()
+        )
+        .as_bytes(),
+    );
+    offsets.push(out.len());
+    out.extend_from_slice(
+        b"5 0 obj\n<< /Type /Font /Subtype /Type3 /FontBBox [0 -2048 2048 0] /FontMatrix [0.00048828125 0 0 -0.00048828125 0 0] /FirstChar 65 /LastChar 66 /Widths [2048 2048] /Encoding << /Type /Encoding /Differences [65 /gA /gB] >> /CharProcs << /gA 6 0 R /gB 7 0 R >> /Resources << /XObject << /Box 8 0 R >> >> >>\nendobj\n",
+    );
+    offsets.push(out.len());
+    out.extend_from_slice(
+        format!(
+            "6 0 obj\n<< /Length {} >>\nstream\n{cp_a}\nendstream\nendobj\n",
+            cp_a.len()
+        )
+        .as_bytes(),
+    );
+    offsets.push(out.len());
+    out.extend_from_slice(
+        format!(
+            "7 0 obj\n<< /Length {} >>\nstream\n{cp_b}\nendstream\nendobj\n",
+            cp_b.len()
+        )
+        .as_bytes(),
+    );
+    offsets.push(out.len());
+    out.extend_from_slice(
+        format!(
+            "8 0 obj\n<< /Type /XObject /Subtype /Form /BBox [0 -2048 2048 0] /Length {} >>\nstream\n{form_box}\nendstream\nendobj\n",
+            form_box.len()
+        )
+        .as_bytes(),
+    );
+
+    let xref_off = out.len();
+    out.extend_from_slice(format!("xref\n0 {}\n", offsets.len()).as_bytes());
+    out.extend_from_slice(b"0000000000 65535 f \n");
+    for &off in &offsets[1..] {
+        out.extend_from_slice(format!("{off:010} 00000 n \n").as_bytes());
+    }
+    out.extend_from_slice(
+        format!(
+            "trailer\n<< /Size {} /Root 1 0 R >>\nstartxref\n{xref_off}\n%%EOF\n",
+            offsets.len()
+        )
+        .as_bytes(),
+    );
+
+    let doc = PdfDocument::from_bytes(out).unwrap();
+    let page = render_page(
+        &doc,
+        0,
+        &RenderOptions {
+            dpi: 72.0,
+            ..RenderOptions::default()
+        },
+    )
+    .unwrap();
+
+    assert!(
+        page.diagnostics.unsupported_counts.is_empty(),
+        "unexpected unsupported features: {:?}",
+        page.diagnostics.unsupported_counts
+    );
+
+    // Glyph A: PDF x in [10, 40], y in [60, 100] -> img (25, 40) must be RED (d1 ignored inner green).
+    assert_eq!(page.pixel_rgba(25, 40), Some([255, 0, 0, 255]));
+    // Gap between A and B: PDF x in [40, 50] -> img (45, 40) must be WHITE.
+    assert_eq!(page.pixel_rgba(45, 40), Some([255, 255, 255, 255]));
+    // Glyph B: PDF x in [50, 80], y in [60, 100] -> img (65, 40) must be BLUE (d0 honored inner Form XObject blue).
+    assert_eq!(page.pixel_rgba(65, 40), Some([0, 0, 255, 255]));
+}
