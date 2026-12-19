@@ -1,0 +1,18 @@
+[package]
+name = "quire-engine"
+edition.workspace = true
+version.workspace = true
+license.workspace = true
+
+[dependencies]
+tiny-skia = "0.11"
+flate2 = { version = "1", default-features = false, features = ["rust_backend"] }
+lru = "0.12"
+thiserror = "2"
+ttf-parser = "0.25"
+weezl = "0.2"
+image = { version = "0.25", default-features = false, features = ["jpeg", "png"] }
+zune-jpeg = "0.5"
+encoding_rs = "0.8"
+fax = "0.3"
+hayro-jpeg2000 = "0.6"

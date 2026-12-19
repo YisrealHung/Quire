@@ -1,0 +1,16 @@
+[package]
+name = "quire-app"
+edition.workspace = true
+version.workspace = true
+license.workspace = true
+
+[dependencies]
+quire-engine = { path = "../quire-engine" }
+iced = { version = "0.14", default-features = false, features = [
+    "wgpu",
+    "tiny-skia",
+    "tokio",
+    "image-without-codecs",
+] }
+rfd = "0.17"
+tokio = { version = "1", features = ["rt"] }

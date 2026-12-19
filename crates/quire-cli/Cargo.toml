@@ -1,0 +1,9 @@
+[package]
+name = "quire-cli"
+edition.workspace = true
+version.workspace = true
+license.workspace = true
+
+[dependencies]
+quire-engine = { path = "../quire-engine" }
+clap = { version = "4", features = ["derive"] }

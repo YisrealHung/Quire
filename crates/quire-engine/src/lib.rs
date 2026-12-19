@@ -1,0 +1,27 @@
+pub mod cmap;
+pub mod content;
+pub mod diagnostics;
+pub mod document;
+pub mod error;
+pub mod filters;
+pub mod font;
+pub mod lexer;
+pub mod object;
+pub mod parser;
+pub mod renderer;
+pub mod sample;
+pub mod shading;
+pub mod worker;
+pub mod xref;
+
+pub use cmap::{SingleByteEncoding, ToUnicodeMap};
+pub use content::{ContentOp, parse_content_stream};
+pub use diagnostics::{DiagnosticCategory, PageDiagnostics};
+pub use document::{PageInfo, PageResourceSummary, PdfDocument, Rect};
+pub use error::{PdfError, Result};
+pub use font::{GlyphItem, ResolvedFont};
+pub use object::{ObjRef, PdfDict, PdfObject, PdfStream};
+pub use renderer::{RenderOptions, RenderedPage, render_page};
+pub use sample::build_sample_pdf;
+pub use worker::{RenderKey, RenderWorker};
+pub use xref::{XRefEntry, XRefKind, XRefTable};
