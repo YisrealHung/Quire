@@ -1,3 +1,5 @@
+#![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
+
 mod state;
 mod theme;
 mod view;
@@ -12,13 +14,26 @@ use std::path::PathBuf;
 use std::sync::Arc;
 
 const THUMB_DPI: f32 = 32.0;
+const APP_ICON_PNG: &[u8] = include_bytes!("../assets/quire-64.png");
+
+fn load_window_icon() -> Option<window::Icon> {
+    let img =
+        ::image::load_from_memory_with_format(APP_ICON_PNG, ::image::ImageFormat::Png).ok()?;
+    let rgba = img.to_rgba8();
+    let (width, height) = rgba.dimensions();
+    window::icon::from_rgba(rgba.into_raw(), width, height).ok()
+}
 
 pub fn main() -> iced::Result {
     iced::application(boot, App::update, App::view)
         .title(App::title)
         .theme(App::theme)
         .subscription(App::subscription)
-        .window_size((1280.0, 860.0))
+        .window(window::Settings {
+            size: iced::Size::new(1280.0, 860.0),
+            icon: load_window_icon(),
+            ..window::Settings::default()
+        })
         .run()
 }
 
