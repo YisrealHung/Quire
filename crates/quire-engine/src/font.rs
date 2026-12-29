@@ -155,6 +155,21 @@ pub struct GlyphItem {
 }
 
 #[derive(Clone, Debug)]
+enum FontFormat {
+    Sfnt {
+        data: Arc<Vec<u8>>,
+        face_index: u32,
+    },
+    Cff {
+        data: Arc<Vec<u8>>,
+        /// Maps CID -> GlyphId for CID-keyed CFF fonts (from the CFF charset).
+        /// Empty for SID-keyed (non-CID) CFF fonts.
+        cid_to_gid: HashMap<u16, GlyphId>,
+    },
+    Type3,
+}
+
+#[derive(Clone, Debug)]
 pub struct ResolvedFont {
     pub base_font: String,
     pub subtype: String,
@@ -163,8 +178,7 @@ pub struct ResolvedFont {
     pub is_symbolic: bool,
     pub decoding_mode: TextDecodingMode,
     pub units_per_em: f32,
-    font_data: Arc<Vec<u8>>,
-    face_index: u32,
+    format: FontFormat,
     encoding: SingleByteEncoding,
     to_unicode: Option<ToUnicodeMap>,
     cid_to_gid: CidToGidMap,
@@ -225,7 +239,7 @@ impl ResolvedFont {
                 .unwrap_or_default();
 
             let (decoding_mode, cjk_hint) = detect_type0_encoding(&enc_name, &ordering, &base_font);
-            let (font_data, is_embedded, units_per_em) =
+            let (format, is_embedded, units_per_em) =
                 load_font_data(doc, &desc_dict, &base_font, cjk_hint)?;
 
             Some(Self {
@@ -236,8 +250,7 @@ impl ResolvedFont {
                 is_symbolic: false,
                 decoding_mode,
                 units_per_em,
-                font_data,
-                face_index: 0,
+                format,
                 encoding: SingleByteEncoding::win_ansi(),
                 to_unicode,
                 cid_to_gid,
@@ -260,8 +273,7 @@ impl ResolvedFont {
                 is_symbolic: false,
                 decoding_mode: TextDecodingMode::SingleByte,
                 units_per_em: 1000.0,
-                font_data: Arc::new(Vec::new()),
-                face_index: 0,
+                format: FontFormat::Type3,
                 encoding,
                 to_unicode,
                 cid_to_gid: CidToGidMap::Identity,
@@ -282,7 +294,7 @@ impl ResolvedFont {
             let is_symbolic = (flags & 4) != 0;
 
             let cjk_hint = detect_cjk_hint_from_name(&base_font);
-            let (font_data, is_embedded, units_per_em) =
+            let (format, is_embedded, units_per_em) =
                 load_font_data(doc, dict, &base_font, cjk_hint)?;
 
             let decoding_mode = if !is_embedded {
@@ -305,8 +317,7 @@ impl ResolvedFont {
                 is_symbolic,
                 decoding_mode,
                 units_per_em,
-                font_data,
-                face_index: 0,
+                format,
                 encoding,
                 to_unicode,
                 cid_to_gid: CidToGidMap::Identity,
@@ -331,7 +342,18 @@ impl ResolvedFont {
     }
 
     pub fn decode_text(&self, bytes: &[u8]) -> Vec<GlyphItem> {
-        let face = Face::parse(&self.font_data, self.face_index).ok();
+        if let FontFormat::Cff {
+            data,
+            cid_to_gid: cff_cid_map,
+        } = &self.format
+        {
+            return self.decode_text_cff(bytes, data, cff_cid_map);
+        }
+
+        let face = match &self.format {
+            FontFormat::Sfnt { data, face_index } => Face::parse(data, *face_index).ok(),
+            _ => None,
+        };
         let mut items = Vec::new();
 
         match self.decoding_mode {
@@ -512,6 +534,121 @@ impl ResolvedFont {
         items
     }
 
+    fn decode_text_cff(
+        &self,
+        bytes: &[u8],
+        data: &[u8],
+        cff_cid_map: &HashMap<u16, GlyphId>,
+    ) -> Vec<GlyphItem> {
+        let cff = ttf_parser::cff::Table::parse(data);
+        let mut items = Vec::new();
+
+        match self.decoding_mode {
+            TextDecodingMode::Cid2Byte | TextDecodingMode::Utf16Be => {
+                let mut i = 0;
+                while i + 1 < bytes.len() {
+                    let code = u16::from_be_bytes([bytes[i], bytes[i + 1]]) as u32;
+                    i += 2;
+                    let unicode_ch = self
+                        .to_unicode
+                        .as_ref()
+                        .and_then(|m| m.lookup(code))
+                        .and_then(|s| s.chars().next());
+                    let is_space = unicode_ch == Some(' ') || code == 0x0020;
+
+                    let gid = cff.as_ref().and_then(|table| {
+                        if !cff_cid_map.is_empty() {
+                            if let Ok(cid) = u16::try_from(code)
+                                && let Some(&g) = cff_cid_map.get(&cid)
+                                && g.0 != 0
+                            {
+                                return Some(g);
+                            }
+                            None
+                        } else if let Some(g) = self.cid_to_gid.map(code)
+                            && g.0 != 0
+                            && g.0 < table.number_of_glyphs()
+                        {
+                            Some(g)
+                        } else {
+                            None
+                        }
+                    });
+
+                    let width_1000 = self.resolve_cff_width(code, gid, cff.as_ref());
+                    items.push(GlyphItem {
+                        code,
+                        glyph_id: gid,
+                        width_1000,
+                        is_space,
+                    });
+                }
+            }
+            TextDecodingMode::SingleByte | TextDecodingMode::Mbcs(_) => {
+                for &b in bytes {
+                    let code = b as u32;
+                    let unicode_ch = self
+                        .to_unicode
+                        .as_ref()
+                        .and_then(|m| m.lookup(code))
+                        .and_then(|s| s.chars().next())
+                        .or_else(|| self.encoding.code_to_char(b));
+                    let is_space = b == 0x20 || unicode_ch == Some(' ');
+
+                    let gid = cff.as_ref().and_then(|table| {
+                        if let Some(name) = self.encoding.code_to_glyph_name(b)
+                            && let Some(g) = table.glyph_index_by_name(name)
+                            && g.0 != 0
+                        {
+                            return Some(g);
+                        }
+                        if let Some(g) = table.glyph_index(b)
+                            && g.0 != 0
+                        {
+                            return Some(g);
+                        }
+                        let direct = GlyphId(b as u16);
+                        if direct.0 != 0 && direct.0 < table.number_of_glyphs() {
+                            return Some(direct);
+                        }
+                        None
+                    });
+
+                    let width_1000 = self.resolve_cff_width(code, gid, cff.as_ref());
+                    items.push(GlyphItem {
+                        code,
+                        glyph_id: gid,
+                        width_1000,
+                        is_space,
+                    });
+                }
+            }
+        }
+
+        items
+    }
+
+    fn resolve_cff_width(
+        &self,
+        code: u32,
+        gid: Option<GlyphId>,
+        cff: Option<&ttf_parser::cff::Table<'_>>,
+    ) -> f32 {
+        if let Some(w) = self.widths.width_for_code(code) {
+            return w;
+        }
+        if let (Some(g), Some(table)) = (gid, cff)
+            && let Some(adv) = table.glyph_width(g)
+        {
+            return (adv as f32) * 1000.0 / self.units_per_em.max(1.0);
+        }
+        if self.has_pdf_widths {
+            self.missing_width
+        } else {
+            self.widths.default_width
+        }
+    }
+
     fn resolve_width(&self, code: u32, gid: Option<GlyphId>, face: Option<&Face<'_>>) -> f32 {
         if let Some(w) = self.widths.width_for_code(code) {
             return w;
@@ -529,11 +666,20 @@ impl ResolvedFont {
     }
 
     pub fn outline_glyph(&self, gid: GlyphId) -> Option<Path> {
-        let face = Face::parse(&self.font_data, self.face_index).ok()?;
         let mut builder = SkiaOutlineBuilder {
             pb: PathBuilder::new(),
         };
-        face.outline_glyph(gid, &mut builder)?;
+        match &self.format {
+            FontFormat::Sfnt { data, face_index } => {
+                let face = Face::parse(data, *face_index).ok()?;
+                face.outline_glyph(gid, &mut builder)?;
+            }
+            FontFormat::Cff { data, .. } => {
+                let cff = ttf_parser::cff::Table::parse(data)?;
+                cff.outline(gid, &mut builder).ok()?;
+            }
+            FontFormat::Type3 => return None,
+        }
         builder.pb.finish()
     }
 }
@@ -596,6 +742,9 @@ fn detect_cjk_hint_from_name(base_font: &str) -> CjkHint {
         || lower.contains("fangsong")
         || lower.contains("kaiti")
         || lower.contains("stsong")
+        || lower.contains("notoserifsc")
+        || lower.contains("sourcehanserifsc")
+        || lower.contains("sourcehanserifcn")
         || base_font.contains("宋体")
         || base_font.contains("仿宋")
         || base_font.contains("楷体")
@@ -604,17 +753,31 @@ fn detect_cjk_hint_from_name(base_font: &str) -> CjkHint {
     } else if lower.contains("simhei")
         || lower.contains("yahei")
         || lower.contains("msyh")
+        || lower.contains("cjksc")
+        || lower.contains("notosanssc")
+        || lower.contains("sourcehansanssc")
+        || lower.contains("sourcehansanscn")
         || base_font.contains("黑体")
         || base_font.contains("微软雅黑")
     {
         CjkHint::ScSans
     } else if lower.contains("mingliu")
         || lower.contains("pmingliu")
+        || lower.contains("notoseriftc")
+        || lower.contains("sourcehanseriftc")
+        || lower.contains("sourcehanseriftw")
         || base_font.contains("細明")
         || base_font.contains("新細明")
     {
         CjkHint::TcSerif
-    } else if lower.contains("jhenghei") || lower.contains("msjh") || base_font.contains("微軟正黑") {
+    } else if lower.contains("jhenghei")
+        || lower.contains("msjh")
+        || lower.contains("cjktc")
+        || lower.contains("notosanstc")
+        || lower.contains("sourcehansanstc")
+        || lower.contains("sourcehansanstw")
+        || base_font.contains("微軟正黑")
+    {
         CjkHint::TcSans
     } else if lower.contains("heisei")
         || lower.contains("msgothic")
@@ -622,9 +785,22 @@ fn detect_cjk_hint_from_name(base_font: &str) -> CjkHint {
         || lower.contains("yugoth")
         || lower.contains("meiryo")
         || lower.contains("hiragino")
+        || lower.contains("cjkjp")
+        || lower.contains("notosansjp")
+        || lower.contains("notoserifjp")
+        || lower.contains("sourcehansansjp")
+        || lower.contains("sourcehanserifjp")
     {
         CjkHint::Jp
-    } else if lower.contains("malgun") || lower.contains("batang") || lower.contains("gulim") {
+    } else if lower.contains("malgun")
+        || lower.contains("batang")
+        || lower.contains("gulim")
+        || lower.contains("cjkkr")
+        || lower.contains("notosanskr")
+        || lower.contains("notoserifkr")
+        || lower.contains("sourcehansanskr")
+        || lower.contains("sourcehanserifkr")
+    {
         CjkHint::Kr
     } else {
         CjkHint::None
@@ -696,8 +872,8 @@ fn load_font_data(
     dict: &PdfDict,
     base_font: &str,
     cjk_hint: CjkHint,
-) -> Option<(Arc<Vec<u8>>, bool, f32)> {
-    // 1. Try embedded TrueType (/FontFile2) or OpenType (/FontFile3)
+) -> Option<(FontFormat, bool, f32)> {
+    // 1. Try embedded TrueType (/FontFile2), OpenType (/FontFile3), or raw CFF (/FontFile3)
     if let Some(desc_obj) = dict.get("FontDescriptor")
         && let Ok(desc_val) = doc.resolve(desc_obj)
         && let Some(desc) = desc_val.as_dict()
@@ -707,10 +883,41 @@ fn load_font_data(
                 && let Ok(ff_val) = doc.resolve(ff_obj)
                 && let Some(stream) = ff_val.as_stream()
                 && let Ok(bytes) = decode_stream(stream)
-                && let Ok(face) = Face::parse(&bytes, 0)
             {
-                let upem = face.units_per_em() as f32;
-                return Some((Arc::new(bytes), true, upem.max(1.0)));
+                if let Ok(face) = Face::parse(&bytes, 0) {
+                    let upem = face.units_per_em() as f32;
+                    return Some((
+                        FontFormat::Sfnt {
+                            data: Arc::new(bytes),
+                            face_index: 0,
+                        },
+                        true,
+                        upem.max(1.0),
+                    ));
+                }
+                if let Some(cff) = ttf_parser::cff::Table::parse(&bytes) {
+                    let mat = cff.matrix();
+                    let upem = if mat.sx.is_finite() && mat.sx.abs() > 1e-6 {
+                        1.0 / mat.sx.abs()
+                    } else {
+                        1000.0
+                    };
+                    let mut cid_to_gid = HashMap::new();
+                    for g in 0..cff.number_of_glyphs() {
+                        let gid = GlyphId(g);
+                        if let Some(cid) = cff.glyph_cid(gid) {
+                            cid_to_gid.insert(cid, gid);
+                        }
+                    }
+                    return Some((
+                        FontFormat::Cff {
+                            data: Arc::new(bytes),
+                            cid_to_gid,
+                        },
+                        true,
+                        upem.max(1.0),
+                    ));
+                }
             }
         }
     }
@@ -719,7 +926,14 @@ fn load_font_data(
     let fallback = system_fallback_font(base_font, cjk_hint)?;
     let face = Face::parse(&fallback, 0).ok()?;
     let upem = face.units_per_em() as f32;
-    Some((fallback, false, upem.max(1.0)))
+    Some((
+        FontFormat::Sfnt {
+            data: fallback,
+            face_index: 0,
+        },
+        false,
+        upem.max(1.0),
+    ))
 }
 
 fn parse_cid_to_gid_map(doc: &PdfDocument, desc_dict: &PdfDict) -> CidToGidMap {

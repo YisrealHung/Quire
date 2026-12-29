@@ -987,3 +987,193 @@ fn type3_font_matrix_widths_d0_d1_and_resources() {
     // Glyph B: PDF x in [50, 80], y in [60, 100] -> img (65, 40) must be BLUE (d0 honored inner Form XObject blue).
     assert_eq!(page.pixel_rgba(65, 40), Some([0, 0, 255, 255]));
 }
+
+fn build_minimal_cid_cff(cid: u16) -> Vec<u8> {
+    fn push_index(out: &mut Vec<u8>, items: &[&[u8]]) {
+        out.extend_from_slice(&(items.len() as u16).to_be_bytes());
+        if items.is_empty() {
+            return;
+        }
+        let total: usize = items.iter().map(|s| s.len()).sum();
+        if total + 1 <= 255 {
+            out.push(1); // offSize = 1
+            let mut off = 1u8;
+            out.push(off);
+            for item in items {
+                off += item.len() as u8;
+                out.push(off);
+            }
+        } else {
+            out.push(2); // offSize = 2
+            let mut off = 1u16;
+            out.extend_from_slice(&off.to_be_bytes());
+            for item in items {
+                off += item.len() as u16;
+                out.extend_from_slice(&off.to_be_bytes());
+            }
+        }
+        for item in items {
+            out.extend_from_slice(item);
+        }
+    }
+
+    fn push_dict_i32(out: &mut Vec<u8>, v: i32) {
+        out.push(29);
+        out.extend_from_slice(&v.to_be_bytes());
+    }
+
+    fn build_top_dict(charset_off: i32, charstrings_off: i32, fdarray_off: i32, fdselect_off: i32) -> Vec<u8> {
+        let mut d = Vec::new();
+        // ROS: SID 391 ("Adobe"), SID 392 ("Identity"), supplement 0
+        push_dict_i32(&mut d, 391);
+        push_dict_i32(&mut d, 392);
+        push_dict_i32(&mut d, 0);
+        d.extend_from_slice(&[12, 30]);
+        // charset
+        push_dict_i32(&mut d, charset_off);
+        d.push(15);
+        // CharStrings
+        push_dict_i32(&mut d, charstrings_off);
+        d.push(17);
+        // FDArray
+        push_dict_i32(&mut d, fdarray_off);
+        d.extend_from_slice(&[12, 36]);
+        // FDSelect
+        push_dict_i32(&mut d, fdselect_off);
+        d.extend_from_slice(&[12, 37]);
+        d
+    }
+
+    let make_cff = |charset_off: i32, charstrings_off: i32, fdarray_off: i32, fdselect_off: i32| {
+        let mut cff = Vec::new();
+        // Header: major=1, minor=0, hdrSize=4, offSize=1
+        cff.extend_from_slice(&[1, 0, 4, 1]);
+        // Name INDEX
+        push_index(&mut cff, &[b"TestCFF"]);
+        // Top DICT INDEX
+        let top_dict = build_top_dict(charset_off, charstrings_off, fdarray_off, fdselect_off);
+        push_index(&mut cff, &[&top_dict]);
+        // String INDEX: SID 391 = "Adobe", SID 392 = "Identity"
+        push_index(&mut cff, &[b"Adobe", b"Identity"]);
+        // Global Subr INDEX (empty)
+        push_index(&mut cff, &[]);
+
+        // Charset (format 0, GID 1 -> `cid`)
+        let c_off = cff.len() as i32;
+        cff.push(0);
+        cff.extend_from_slice(&cid.to_be_bytes());
+
+        // FDSelect (format 3, 1 range: [0..2) -> FD 0)
+        let fds_off = cff.len() as i32;
+        cff.extend_from_slice(&[3, 0, 1, 0, 0, 0, 0, 2]);
+
+        // CharStrings INDEX (GID 0 = .notdef, GID 1 = filled 800x800 square at (100, 100))
+        let cs_off = cff.len() as i32;
+        let cs_notdef: &[u8] = &[14]; // endchar
+        let mut cs_box = Vec::new();
+        // 100 100 rmoveto
+        cs_box.extend_from_slice(&[28, 0, 100, 28, 0, 100, 21]);
+        // 800 hlineto, 800 vlineto, -800 hlineto, endchar
+        cs_box.extend_from_slice(&[28, 3, 32, 6]);
+        cs_box.extend_from_slice(&[28, 3, 32, 7]);
+        cs_box.extend_from_slice(&[28, 0xFC, 0xE0, 6]);
+        cs_box.push(14);
+        push_index(&mut cff, &[cs_notdef, &cs_box]);
+
+        // FDArray INDEX (1 Font DICT with Private size=0, offset=0)
+        let fda_off = cff.len() as i32;
+        let fd_dict: &[u8] = &[139, 139, 18]; // Private: 0 0
+        push_index(&mut cff, &[fd_dict]);
+
+        (cff, c_off, cs_off, fda_off, fds_off)
+    };
+
+    let (_, c_off, cs_off, fda_off, fds_off) = make_cff(0, 0, 0, 0);
+    let (cff, _, _, _, _) = make_cff(c_off, cs_off, fda_off, fds_off);
+    cff
+}
+
+#[test]
+fn cid_font_type0c_raw_cff_renders_glyphs() {
+    let cff = build_minimal_cid_cff(0x0042);
+    let mut out = Vec::new();
+    let mut offsets = vec![0usize];
+    out.extend_from_slice(b"%PDF-1.7\n");
+
+    let content = "0 0 1 rg BT /F0 50 Tf 1 0 0 1 10 20 Tm <0042> Tj ET";
+
+    offsets.push(out.len());
+    out.extend_from_slice(b"1 0 obj\n<< /Type /Catalog /Pages 2 0 R >>\nendobj\n");
+    offsets.push(out.len());
+    out.extend_from_slice(b"2 0 obj\n<< /Type /Pages /Kids [3 0 R] /Count 1 >>\nendobj\n");
+    offsets.push(out.len());
+    out.extend_from_slice(
+        b"3 0 obj\n<< /Type /Page /Parent 2 0 R /MediaBox [0 0 100 100] /Resources << /Font << /F0 5 0 R >> >> /Contents 4 0 R >>\nendobj\n",
+    );
+    offsets.push(out.len());
+    out.extend_from_slice(
+        format!(
+            "4 0 obj\n<< /Length {} >>\nstream\n{content}\nendstream\nendobj\n",
+            content.len()
+        )
+        .as_bytes(),
+    );
+    offsets.push(out.len());
+    out.extend_from_slice(
+        b"5 0 obj\n<< /Type /Font /Subtype /Type0 /BaseFont /FAAAAA+TestCFF /Encoding /Identity-H /DescendantFonts [6 0 R] >>\nendobj\n",
+    );
+    offsets.push(out.len());
+    out.extend_from_slice(
+        b"6 0 obj\n<< /Type /Font /Subtype /CIDFontType0 /BaseFont /FAAAAA+TestCFF /CIDSystemInfo << /Registry (Adobe) /Ordering (Identity) /Supplement 0 >> /FontDescriptor 7 0 R /DW 1000 >>\nendobj\n",
+    );
+    offsets.push(out.len());
+    out.extend_from_slice(
+        b"7 0 obj\n<< /Type /FontDescriptor /FontName /FAAAAA+TestCFF /Flags 4 /FontBBox [0 0 1000 1000] /FontFile3 8 0 R >>\nendobj\n",
+    );
+    offsets.push(out.len());
+    out.extend_from_slice(
+        format!(
+            "8 0 obj\n<< /Subtype /CIDFontType0C /Length {} >>\nstream\n",
+            cff.len()
+        )
+        .as_bytes(),
+    );
+    out.extend_from_slice(&cff);
+    out.extend_from_slice(b"\nendstream\nendobj\n");
+
+    let xref_off = out.len();
+    out.extend_from_slice(format!("xref\n0 {}\n", offsets.len()).as_bytes());
+    out.extend_from_slice(b"0000000000 65535 f \n");
+    for &off in &offsets[1..] {
+        out.extend_from_slice(format!("{off:010} 00000 n \n").as_bytes());
+    }
+    out.extend_from_slice(
+        format!(
+            "trailer\n<< /Size {} /Root 1 0 R >>\nstartxref\n{xref_off}\n%%EOF\n",
+            offsets.len()
+        )
+        .as_bytes(),
+    );
+
+    let doc = PdfDocument::from_bytes(out).unwrap();
+    let page = render_page(
+        &doc,
+        0,
+        &RenderOptions {
+            dpi: 72.0,
+            ..RenderOptions::default()
+        },
+    )
+    .unwrap();
+
+    assert!(
+        page.diagnostics.unsupported_counts.is_empty(),
+        "unexpected unsupported features: {:?}",
+        page.diagnostics.unsupported_counts
+    );
+
+    // Glyph occupies PDF x in [15, 55], y in [25, 65] -> img (35, 55) must be BLUE.
+    assert_eq!(page.pixel_rgba(35, 55), Some([0, 0, 255, 255]));
+    // Outside glyph -> WHITE.
+    assert_eq!(page.pixel_rgba(5, 5), Some([255, 255, 255, 255]));
+}

@@ -2078,7 +2078,7 @@ dependencies = [
 
 [[package]]
 name = "quire-app"
-version = "0.1.0"
+version = "0.1.1"
 dependencies = [
  "iced",
  "image",
@@ -2090,7 +2090,7 @@ dependencies = [
 
 [[package]]
 name = "quire-cli"
-version = "0.1.0"
+version = "0.1.1"
 dependencies = [
  "clap",
  "quire-engine",
@@ -2098,7 +2098,7 @@ dependencies = [
 
 [[package]]
 name = "quire-engine"
-version = "0.1.0"
+version = "0.1.1"
 dependencies = [
  "encoding_rs",
  "fax",
